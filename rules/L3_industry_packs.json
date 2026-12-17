@@ -1,0 +1,243 @@
+{
+  "version": "1.0",
+  "layer": "L3",
+  "description": "行业包：选装。每个行业一个文件，用户按需启用；不启用不影响 L1/L2。",
+  "packs": {
+    "chemical": {
+      "label": "化工 / 制造",
+      "rules": [
+        {
+          "id": "formula_code",
+          "name": "配方/工艺编号",
+          "level": "warn",
+          "match": "regex",
+          "pattern": "(?:配方|工艺|牌号)[-_ ]?[A-Z0-9]{2,8}",
+          "mask": "entity_type",
+          "mask_example": "配方-A",
+          "why": "配方与工艺属核心技术资产",
+          "pos_example": "配方-EP12",
+          "neg_example": "配方说明（无编号）"
+        },
+        {
+          "id": "unit_cost",
+          "name": "成本/单价",
+          "level": "warn",
+          "match": "regex_context",
+          "pattern": "(?:成本|单价|毛利|底价)[^\\n]{0,8}?(\\d+(?:\\.\\d+)?)\\s*(元|万元)(?:/\\s*(吨|千克|kg|t))?",
+          "mask": "amount",
+          "mask_example": "¥***",
+          "why": "成本与底价是议价核心信息",
+          "pos_example": "成本 4200 元/吨",
+          "neg_example": "计划量 120 吨"
+        },
+        {
+          "id": "equipment_tag",
+          "name": "装置位号",
+          "level": "confirm",
+          "match": "regex",
+          "pattern": "(?<![A-Za-z0-9-])[A-Z]{1,4}-\\d{3,5}[A-Z]?(?![A-Za-z0-9-])",
+          "mask": "none",
+          "mask_example": "（仅标注）",
+          "why": "位号本身不敏感，但与工艺参数同时出现时敏感",
+          "pos_example": "装置位号：R-1201A",
+          "neg_example": "质量管理体系 ISO-9001 认证（ISO 为 3 字母+4 位数字，属标准号，需在词表排除）",
+          "note": "ISO-9001 与装置位号同形，故设 standards_exclude 名单；这是真实误报，不掩盖",
+          "exclude_prefixes": [
+            "ISO",
+            "GB",
+            "GBT",
+            "HG",
+            "ASTM",
+            "DIN",
+            "EN"
+          ]
+        }
+      ],
+      "standards_exclude": [
+        "ISO",
+        "GB",
+        "GBT",
+        "HG",
+        "ASTM",
+        "DIN",
+        "EN"
+      ]
+    },
+    "finance": {
+      "label": "财务 / 商务",
+      "rules": [
+        {
+          "id": "contract_no",
+          "name": "合同编号",
+          "level": "warn",
+          "match": "regex",
+          "pattern": "(?:合同|Contract)\\s*(?:编号|No\\.?)?\\s*[:：]?\\s*[A-Z0-9-]{6,}",
+          "mask": "entity_type",
+          "mask_example": "合同-1",
+          "why": "合同号可被用于伪造与查询关联",
+          "pos_example": "合同编号：HT-2024-0123",
+          "neg_example": "合同已签署"
+        },
+        {
+          "id": "account_balance",
+          "name": "科目余额/毛利",
+          "level": "warn",
+          "match": "regex_context",
+          "pattern": "(?:余额|毛利|利润|回款)[^\\n]{0,8}?(\\d+(?:\\.\\d+)?)\\s*(元|万元)",
+          "mask": "amount",
+          "mask_example": "¥***",
+          "why": "未公开财务数据",
+          "pos_example": "毛利 128 万元",
+          "neg_example": "毛利说明"
+        },
+        {
+          "id": "quote_floor",
+          "name": "报价底线",
+          "level": "warn",
+          "match": "keyword",
+          "pattern": "(?:底价|最低价|不低于|让利上限)",
+          "mask": "sentence",
+          "mask_example": "（整句隐藏）",
+          "why": "让利空间暴露即失去谈判空间",
+          "pos_example": "底价不低于 4200",
+          "neg_example": "价格见附件"
+        }
+      ]
+    },
+    "education": {
+      "label": "教育",
+      "rules": [
+        {
+          "id": "student_id",
+          "name": "学号",
+          "level": "warn",
+          "match": "regex",
+          "pattern": "(?:学号|学籍号)\\s*[:：]?\\s*\\d{6,}",
+          "mask": "partial",
+          "mask_example": "学号-***",
+          "why": "学号可关联到具体学生",
+          "pos_example": "学号：2024010234",
+          "neg_example": "年级 3"
+        },
+        {
+          "id": "grade_score",
+          "name": "成绩",
+          "level": "warn",
+          "match": "regex",
+          "pattern": "(?:成绩|得分|分数)\\s*[:：]?\\s*\\d{1,3}(?:\\.\\d+)?",
+          "mask": "amount",
+          "mask_example": "**",
+          "why": "成绩属学生个人信息",
+          "pos_example": "成绩：92",
+          "neg_example": "满分 100，及格线 60（说明性，不含「成绩/得分/分数」）"
+        },
+        {
+          "id": "parent_contact",
+          "name": "家长联系方式",
+          "level": "block",
+          "match": "inherited",
+          "pattern": "(?<!\\d)1[3-9]\\d{9}(?!\\d)",
+          "mask": "keep_prefix_suffix",
+          "mask_example": "138****5678",
+          "why": "未成年人监护人号码，属敏感个人信息",
+          "pos_example": "家长电话：13812345678",
+          "neg_example": "会议电话：13900000000（无家长/监护人上下文）",
+          "inherits": "cn_mobile",
+          "context_required": "家长|监护人|父母"
+        }
+      ]
+    },
+    "medical": {
+      "label": "医疗 / 健康",
+      "rules": [
+        {
+          "id": "medical_record_no",
+          "name": "病历号",
+          "level": "block",
+          "match": "regex",
+          "pattern": "(?:病历号|门诊号|住院号)\\s*[:：]?\\s*[A-Z0-9]{6,}",
+          "mask": "partial",
+          "mask_example": "病历号-***",
+          "why": "可关联到患者身份与诊疗记录",
+          "pos_example": "门诊号：MZ20240101",
+          "neg_example": "科室：内科"
+        },
+        {
+          "id": "diagnosis",
+          "name": "诊断描述",
+          "level": "confirm",
+          "match": "keyword",
+          "pattern": "(?:诊断|确诊|病种)",
+          "mask": "none",
+          "mask_example": "（仅标注）",
+          "why": "属健康信息，是否脱敏依用途",
+          "pos_example": "诊断：高血压",
+          "neg_example": "见附表"
+        },
+        {
+          "id": "prescription",
+          "name": "处方",
+          "level": "confirm",
+          "match": "regex",
+          "pattern": "处方\\s*[:：]\\s*\\S+",
+          "mask": "none",
+          "mask_example": "（仅标注）",
+          "why": "用药信息属敏感健康数据",
+          "pos_example": "处方：氨氯地平 5mg",
+          "neg_example": "处方单模板（「处方」后无冒号与内容）"
+        }
+      ]
+    },
+    "credential": {
+      "label": "账号与凭据",
+      "rules": [
+        {
+          "id": "credential_exposure",
+          "name": "账号口令暴露",
+          "level": "block",
+          "match": "regex_context",
+          "pattern": "(?:密码|口令|[Pp]assword|[Pp]asswd)\\s*[：:=]\\s*([A-Za-z0-9@#$%^&*_.!\\-]{6,40})(?![^\\s])",
+          "exclude_values": [
+            "见附件",
+            "已设置",
+            "无",
+            "NotSet",
+            "字段说明"
+          ],
+          "mask": "full",
+          "mask_example": "<凭据已移除>",
+          "why": "账号口令外发即等于移交系统访问权限，属最高危泄露",
+          "pos_example": "密码：Example@123（口令本身）",
+          "neg_example": "密码：见附件（指代，非口令值）",
+          "note": "W1 实测暴露两轮问题：①第1版允许任意非空白字符 → 吞掉「password=1】就是不编码的方式」整段；②第2版虽收紧字符集，但关键词分支缺冒号要求 → 仍能吞。最终形态：关键词(含 Password) + 必须冒号/等号 + 值须为 ASCII 口令字符集。**与 L2 credential_inline 同源，启用 L2 时应关闭本规则以避免重复。**",
+          "discovered": "2026-12-12 文件实测（users.xlsx E3=口令单元格）",
+          "detector_mode": "value_only",
+          "deprecated_by": "L2/credential_inline"
+        },
+        {
+          "id": "redeem_code",
+          "name": "兑换码/充值码",
+          "level": "block",
+          "match": "regex",
+          "pattern": "(?<![0-9A-Za-z])[0-9a-f]{32}(?![0-9A-Za-z])",
+          "mask": "full",
+          "mask_example": "<兑换码已移除>",
+          "why": "一次性充值码泄露等同直接损失额度",
+          "pos_example": "0123456789abcdef0123456789abcdef（独立单元格）",
+          "neg_example": "dps.0123456789abcdef0123456789abcdef://（URL Scheme 中的 hash，不是兑换码）",
+          "discovered": "2026-12-12 文件实测（同一 xlsx G3 列）",
+          "note": "W1 第三轮实测：原式 `(?<![0-9a-f])` 会把 URL Scheme `dps.0123456789abcdef0123456789abcdef://` 里的 32 位 hash 也抓出来。两项修正：①左断言扩展为 `[0-9A-Za-z]`（前面有字母即排除）；②加 `exclude_context`（同串含 :// 或 wx 前缀即排除）。",
+          "exclude_context": [
+            "://",
+            "wx",
+            "appId"
+          ]
+        }
+      ]
+    }
+  },
+  "notes": [
+    "行业包默认全部关闭；用户启用哪个就只加载哪个。",
+    "行业包只增不改：不得修改 L1/L2 的判定顺序。"
+  ]
+}

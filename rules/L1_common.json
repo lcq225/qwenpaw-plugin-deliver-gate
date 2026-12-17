@@ -1,0 +1,99 @@
+{
+  "version": "1.0",
+  "layer": "L1",
+  "description": "通用层：随插件内置，任何用户不配置即可用。仅覆盖跨行业公认的个人身份与资金信息。",
+  "rules": [
+    {
+      "id": "cn_id_card",
+      "name": "中国大陆身份证号",
+      "level": "block",
+      "countries": [
+        "CN"
+      ],
+      "detector": {
+        "type": "regex_or_checksum",
+        "pattern": "[1-9]\\d{5}(19|20)\\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\\d|3[01])\\d{3}[\\dXx]",
+        "checksum": "cn_id_18"
+      },
+      "mask": "keep_prefix_suffix",
+      "mask_example": "110***********1234",
+      "why": "法定个人身份标识，发出即构成个人信息泄露",
+      "pos_example": "110105199003071239",
+      "neg_example": "110105199003071230（位长正确但校验位不符，不命中）"
+    },
+    {
+      "id": "cn_mobile",
+      "name": "中国大陆手机号",
+      "level": "block",
+      "countries": [
+        "CN"
+      ],
+      "detector": {
+        "type": "regex",
+        "pattern": "(?<!\\d)1[3-9]\\d{9}(?!\\d)"
+      },
+      "mask": "keep_prefix_suffix",
+      "mask_example": "138****5678",
+      "why": "可直接用于电话/短信骚扰与身份关联",
+      "pos_example": "13812345678",
+      "neg_example": "12345678901234（订单号，不以 1[3-9] 开头）"
+    },
+    {
+      "id": "bank_card_luhn",
+      "name": "银行卡号",
+      "level": "block",
+      "countries": [
+        "*"
+      ],
+      "detector": {
+        "type": "regex_or_checksum",
+        "pattern": "(?<!\\d)\\d{16,19}(?!\\d)",
+        "checksum": "luhn"
+      },
+      "mask": "keep_prefix_suffix",
+      "mask_example": "6222********1234",
+      "why": "资金信息，泄露可导致盗刷与诈骗定向",
+      "pos_example": "6222021234567894",
+      "neg_example": "1234567890123456（Luhn 不通过）"
+    },
+    {
+      "id": "email",
+      "name": "电子邮箱",
+      "level": "confirm",
+      "countries": [
+        "*"
+      ],
+      "detector": {
+        "type": "regex",
+        "pattern": "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}"
+      },
+      "mask": "partial",
+      "mask_example": "z***@example.com",
+      "why": "属个人信息但不必然敏感，是否脱敏取决于收件人",
+      "pos_example": "zhang.san@example.com",
+      "neg_example": "@example（缺少本地部分与顶级域）"
+    },
+    {
+      "id": "passport_like",
+      "name": "护照/通行证类证件号",
+      "level": "block",
+      "countries": [
+        "*"
+      ],
+      "detector": {
+        "type": "regex",
+        "pattern": "(?<![A-Za-z0-9])([EGDSPH]\\d{8}|[A-Z]\\d{7,8})(?![A-Za-z0-9])"
+      },
+      "mask": "keep_prefix_suffix",
+      "mask_example": "E********",
+      "why": "出入境证件号，可直接关联身份",
+      "pos_example": "E12345678",
+      "neg_example": "A1234（位长不足）"
+    }
+  ],
+  "notes": [
+    "L1 只放跨行业公认项；任何需要组织或行业知识的规则不得进 L1。",
+    "confirm 级别只标注不替换，由人放行。",
+    "所有 block 规则必须带正例与反例，否则不予发布。"
+  ]
+}

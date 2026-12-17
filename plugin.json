@@ -1,0 +1,45 @@
+{
+  "id": "deliver-gate",
+  "name": "交付闸门 Deliver Gate",
+  "version": "0.1.4",
+  "type": "tool",
+  "description": "Check a document or spreadsheet for personal, commercial and credential exposure before you send it outside. Three-layer rules: common (ID/mobile/bank/email/passport), organisation (customer/supplier names, internal hosts and ports, employee IDs, inline credentials), and optional industry packs (chemical, finance, education, medical, credential). Produces a findings report with exact locations and a redacted copy; never modifies the original.",
+  "description_i18n": {
+    "zh-CN": "文件对外发送前的隐私与风险体检：识别身份证、手机号、银行卡、口令、兑换码、客户与供应商名、内网地址与端口等，定位到页/段/单元格，并生成脱敏副本；原文件只读。三层规则可配置，行业包可插拔。"
+  },
+  "author": "LCQ",
+  "entry": {
+    "backend": "plugin.py"
+  },
+  "dependencies": [],
+  "qwenpaw_version": {
+    "min": "2.3.0",
+    "max": "2.99.0"
+  },
+  "license": "Apache-2.0",
+  "meta": {
+    "tools": [
+      {
+        "name": "deliver_gate_scan",
+        "description": "扫描文件中的敏感信息，返回带文件/页/段/单元格位置的清单；不修改文件",
+        "icon": "🔍",
+        "tool_type": "internal",
+        "requires_config": false
+      },
+      {
+        "name": "deliver_gate_redact",
+        "description": "在副本上替换敏感信息，保留版式，原文件不动；返回副本路径与残留复核结果",
+        "icon": "🛡️",
+        "tool_type": "internal",
+        "requires_config": false
+      },
+      {
+        "name": "deliver_gate_rules",
+        "description": "查看/校验当前三层规则集（L1通用/L2组织/L3行业包），返回规则数与启用状态",
+        "icon": "📋",
+        "tool_type": "internal",
+        "requires_config": false
+      }
+    ]
+  }
+}

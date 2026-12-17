@@ -1,0 +1,112 @@
+{
+  "version": "1.1",
+  "layer": "L2",
+  "description": "组织层模板：用户导入自己的词表，5 分钟配好。不配也能用（只查 L1）。所有示例名均为虚构。",
+  "how_to_use": [
+    "1. 复制本文件为 L2_org.json",
+    "2. 把 entities 下的列表替换成自己的客户名/供应商名/内部域名/工号规则",
+    "3. 在插件设置页选择该文件，或放进 rules/ 目录",
+    "4. 用「体检」工具跑一份样本，确认命中符合预期（可先在 dry_run=true 下只标注不替换）"
+  ],
+  "entities": {
+    "customer_names": {
+      "level": "warn",
+      "match": "dict_exact_or_alias",
+      "mask": "entity_type",
+      "mask_example": "客户-A",
+      "why": "客户名单属商业敏感，外发可致议价权损失",
+      "sample": [
+        "示例客户甲公司",
+        "示例客户乙公司"
+      ],
+      "aliases": {
+        "示例客户甲公司": [
+          "甲客户"
+        ]
+      }
+    },
+    "supplier_names": {
+      "level": "warn",
+      "match": "dict_exact_or_alias",
+      "mask": "entity_type",
+      "mask_example": "供应商-A",
+      "why": "供应商名单暴露采购结构与议价空间",
+      "sample": [
+        "示例供应商丙公司"
+      ],
+      "aliases": {}
+    },
+    "internal_hosts": {
+      "level": "warn",
+      "match": "regex",
+      "pattern": "(?<!\\d)(10\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|172\\.(1[6-9]|2\\d|3[01])\\.\\d{1,3}\\.\\d{1,3}|192\\.168\\.\\d{1,3}\\.\\d{1,3})(?!\\d)",
+      "mask": "remove",
+      "mask_example": "（删除）",
+      "why": "内网地址暴露网络结构，属攻击面信息",
+      "pos_example": "10.0.0.10",
+      "neg_example": "8.8.8.8（公网 DNS）"
+    },
+    "employee_id": {
+      "level": "confirm",
+      "match": "regex",
+      "pattern": "(?<![A-Za-z0-9/])((?:[A-Z]{1,3}\\d{5,8})|(?<![A-Za-z0-9]\\d)(?:\\d{5,8})(?![0-9]))(?![A-Za-z0-9])",
+      "mask": "partial",
+      "mask_example": "工号-***",
+      "why": "可关联到具体个人，但是否需脱敏取决于收件人",
+      "pos_example": "工号：E00123（员工编号）",
+      "neg_example": "PID 23168（进程号）/ appId=09999999（App 标识）",
+      "must_differ_from": [
+        "pid"
+      ],
+      "neg_context": "(?:PID|进程号|appId|端口|端口号)",
+      "note": "W2 实测：U 号规则把 PID 23168 与支付宝 AppID 09999999 误判为工号（2 处误报）。修正思路：加负向上下文（PID/进程号/appId 附近不判）+ 左断言排除 / 后的数字串。仍保留 confirm 级——工号本身是否敏感取决于收件人。"
+    },
+    "project_codes": {
+      "level": "warn",
+      "match": "dict_exact",
+      "mask": "entity_type",
+      "mask_example": "项目-1",
+      "why": "未公开项目代号可透露业务方向",
+      "sample": [
+        "示例项目代号A"
+      ],
+      "aliases": {}
+    },
+    "internal_ports": {
+      "level": "warn",
+      "match": "regex_context",
+      "pattern": "(?:端口|port)\\s*[:：]?\\s*\\d{4,5}(?:\\s*[-~]\\s*\\d{4,5})?|(?:\\d{4,5})\\s*(?!\\d)(?:端口)",
+      "context_hint": "需与「端口/port」同句出现，裸四位数字（如版本号、金额）不判",
+      "mask": "partial",
+      "mask_example": "端口 ****",
+      "why": "内部服务端口暴露网络结构，配合主机信息可定位攻击面",
+      "pos_example": "监听端口 9000-9005",
+      "neg_example": "PID 23168（进程号，无端口上下文）",
+      "discovered": "2026-12-12 W1 PDF 实测：报告写明 9000-9005 端口段，现有规则全部漏检",
+      "note": "W1 实测：原 pattern 把 `PID 23168` 之外的 `端口8012` 抓到了，但用「数字在前」分支会把 PID 也带进来，故删除后一分支，只保留「端口+数字」形态。"
+    },
+    "credential_inline": {
+      "level": "block",
+      "match": "regex",
+      "pattern": "(?:(?:密码|口令)[：:]\\s*([A-Za-z0-9@#$%^&*_.!\\-]{6,40})|(?:[Pp]assword|[Pp]asswd)[=:]\\s*([A-Za-z0-9@#$%^&*_.!\\-]{6,40}))(?![^\\s])",
+      "exclude_values": [
+        "见附件",
+        "已设置",
+        "无"
+      ],
+      "mask": "full",
+      "mask_example": "<凭据已移除>",
+      "why": "行内口令泄露属最高危，与 credential 行业包同源，此处保留以便不启行业包时也能拦",
+      "pos_example": "登录口令：abc@123",
+      "neg_example": "这不是口令：abc123（值形态符合但上下文不是口令）",
+      "supersedes": "L3-credential/credential_exposure（避免两处重复命中，启用 L3 时以 L2 版本为先）",
+      "note": "W1 三轮实测：①任意字符 → 吞说明文字；②收紧但缺冒号 → 吞「：systemctl」等命令；③须单独处理两种形态：`密码：值` / `password=值`。最终以双分支表达，避免 `:` 后误吃命令名。",
+      "non_ascii_excluded": true
+    }
+  },
+  "notes": [
+    "L2 全部可由用户清空——清空后插件仍以 L1 工作。",
+    "示例值必须虚构；发布前跑一遍 ensure_no_real_data 检查（见验收单）。",
+    "aliases 用于简称/旧名，避免只拦全称漏简称。"
+  ]
+}
