@@ -1,0 +1,17 @@
+{
+  "customer_names": [
+    "示例客户甲公司",
+    "示例客户乙公司"
+  ],
+  "supplier_names": [
+    {
+      "name": "示例供应商丙公司",
+      "aliases": [
+        "丙供应商"
+      ]
+    }
+  ],
+  "project_codes": [
+    "示例项目代号A"
+  ]
+}

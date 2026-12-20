@@ -1,9 +1,9 @@
 {
   "id": "deliver-gate",
   "name": "交付闸门 Deliver Gate",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "type": "tool",
-  "description": "Check a document or spreadsheet for personal, commercial and credential exposure before you send it outside. Three-layer rules: common (ID/mobile/bank/email/passport), organisation (customer/supplier names, internal hosts and ports, employee IDs, inline credentials), and optional industry packs (chemical, finance, education, medical, credential). Produces a findings report with exact locations and a redacted copy; never modifies the original.",
+  "description": "Check a document or spreadsheet for personal, commercial and credential exposure before you send it outside. Three-layer rules: common (ID/mobile/bank/email/passport), organisation (customer/supplier names, project codes, internal hosts and ports, employee IDs, inline credentials), and optional industry packs (chemical, finance, education, medical, credential). Produces a findings report with exact locations and a redacted copy; redaction is fail-closed (blocked when residuals or unscanned images remain); never modifies the original.",
   "description_i18n": {
     "zh-CN": "文件对外发送前的隐私与风险体检：识别身份证、手机号、银行卡、口令、兑换码、客户与供应商名、内网地址与端口等，定位到页/段/单元格，并生成脱敏副本；原文件只读。三层规则可配置，行业包可插拔。"
   },
@@ -28,7 +28,7 @@
       },
       {
         "name": "deliver_gate_redact",
-        "description": "在副本上替换敏感信息，保留版式，原文件不动；返回副本路径与残留复核结果",
+        "description": "在副本上替换敏感信息，保留版式，原文件不动；返回副本路径与残留复核结果（fail-closed：status=blocked 或 deliverable=false 时不得交付）",
         "icon": "🛡️",
         "tool_type": "internal",
         "requires_config": false
@@ -37,6 +37,13 @@
         "name": "deliver_gate_rules",
         "description": "查看/校验当前三层规则集（L1通用/L2组织/L3行业包），返回规则数与启用状态",
         "icon": "📋",
+        "tool_type": "internal",
+        "requires_config": false
+      },
+      {
+        "name": "deliver_gate_sync_l2",
+        "description": "离线从本地 CSV/JSON 资产台账生成/更新 rules/L2_org.json 名单词表（默认 dry_run 只预览）",
+        "icon": "🧾",
         "tool_type": "internal",
         "requires_config": false
       }

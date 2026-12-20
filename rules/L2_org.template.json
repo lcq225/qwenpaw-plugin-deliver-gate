@@ -3,10 +3,10 @@
   "layer": "L2",
   "description": "组织层模板：用户导入自己的词表，5 分钟配好。不配也能用（只查 L1）。所有示例名均为虚构。",
   "how_to_use": [
-    "1. 复制本文件为 L2_org.json",
-    "2. 把 entities 下的列表替换成自己的客户名/供应商名/内部域名/工号规则",
-    "3. 在插件设置页选择该文件，或放进 rules/ 目录",
-    "4. 用「体检」工具跑一份样本，确认命中符合预期（可先在 dry_run=true 下只标注不替换）"
+    "1. 复制本文件为同目录 L2_org.json（加载器优先读 L2_org.json，没有才回退到本模板）",
+    "2. 把 entities 下的 sample/aliases 替换成自己的客户名/供应商名/项目代号；也可用 deliver_gate_sync_l2 从本地 CSV/JSON 资产台账离线生成（默认 dry_run）",
+    "3. 放进 rules/ 目录即可生效；regex 类实体（内网地址/端口/工号/口令）保持模板默认",
+    "4. 用 deliver_gate_scan 跑一份样本（只读不改文件）确认命中符合预期；误报可写到 rules/allowlist.json 的 values/patterns 白名单"
   ],
   "entities": {
     "customer_names": {

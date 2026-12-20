@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import csv
 import html
 import json
 import logging
@@ -27,7 +28,7 @@ except Exception:  # pragma: no cover
     PluginApi = object  # type: ignore
 
 logger = logging.getLogger(__name__)
-PLUGIN_VERSION = "0.1.4"
+PLUGIN_VERSION = "0.1.5"
 HERE = Path(__file__).resolve().parent
 
 # ---------------------------------------------------------------- 规则加载
@@ -44,19 +45,65 @@ def _load_json(name: str):
         return json.load(f)
 
 
+def _resolve_rules_path(d: Path, base: str) -> Path:
+    """规则文件解析：L2 优先用用户维护的 L2_org.json，没有则用内置模板。"""
+    if base == "L2":
+        user_f = d / "L2_org.json"
+        if user_f.exists():
+            return user_f
+        return d / "L2_org.template.json"
+    return d / {"L1": "L1_common.json", "L3": "L3_industry_packs.json"}[base]
+
+
+def _expand_l2_entity(key: str, ent: dict):
+    """把 L2 实体展开成可匹配规则。
+
+    修复 v0.1.4 的缺陷：dict_exact_or_alias / dict_exact 实体（客户名、供应商名、
+    项目代号）没有 pattern 字段，旧代码 `if e.get("pattern")` 直接把它们丢掉，
+    导致模板里这三类规则从未生效。
+    """
+    e = dict(ent)
+    e["id"] = key
+    if e.get("pattern"):
+        return e
+    if e.get("match") in ("dict_exact_or_alias", "dict_exact"):
+        terms = []
+
+        def _add(x):
+            if isinstance(x, str):
+                x = x.strip()
+                if x and x not in terms:
+                    terms.append(x)
+
+        aliases = e.get("aliases") or {}
+        for k, v in aliases.items():
+            _add(k)
+            for a in (v or []):
+                _add(a)
+        for s in list(e.get("sample") or []) + list(e.get("values") or []) + list(e.get("names") or []):
+            _add(s)
+            for a in (aliases.get(s) or []):
+                _add(a)
+        if terms:
+            terms = sorted(terms, key=len, reverse=True)
+            e["match_original"] = e.get("match")
+            e["pattern"] = "(?:%s)" % "|".join(re.escape(t) for t in terms)
+            return e
+    return None
+
+
 def load_rules(packs=("L2", "credential"), rules_dir=None):
     """返回 [(layer, rule_dict)]；deprecated 规则自动跳过。"""
     d = Path(rules_dir) if rules_dir else (HERE / "rules")
     l1 = json.loads((d / "L1_common.json").read_text(encoding="utf-8"))
-    l2 = json.loads((d / "L2_org.template.json").read_text(encoding="utf-8"))
+    l2 = json.loads(_resolve_rules_path(d, "L2").read_text(encoding="utf-8"))
     l3 = json.loads((d / "L3_industry_packs.json").read_text(encoding="utf-8"))
 
     out = [("L1", r) for r in l1["rules"]]
     if "L2" in packs:
         for key, ent in l2["entities"].items():
-            e = dict(ent)
-            e["id"] = key
-            if e.get("pattern"):
+            e = _expand_l2_entity(key, ent)
+            if e:
                 out.append(("L2", e))
     for p in packs:
         if p in l3["packs"]:
@@ -64,6 +111,26 @@ def load_rules(packs=("L2", "credential"), rules_dir=None):
                 if not r.get("deprecated_by"):
                     out.append(("L3-" + p, r))
     return out
+
+
+def _load_allowlist(rules_dir=None):
+    """加载白名单（可选 allowlist.json）：精确值 values + 全匹配正则 patterns。"""
+    d = Path(rules_dir) if rules_dir else (HERE / "rules")
+    f = d / "allowlist.json"
+    if not f.exists():
+        return set(), [], ""
+    try:
+        data = json.loads(f.read_text(encoding="utf-8"))
+        vals = {str(x).strip() for x in (data.get("values") or []) if str(x).strip()}
+        pats, warn = [], ""
+        for pat in data.get("patterns") or []:
+            try:
+                pats.append(re.compile(pat))
+            except re.error as ex:
+                warn = "allowlist_invalid_pattern: %s (%s)" % (pat, ex)
+        return vals, pats, warn
+    except Exception as ex:
+        return set(), [], "allowlist_load_failed: %s" % ex
 
 
 # ---------------------------------------------------------------- 校验位
@@ -190,76 +257,246 @@ def _is_placeholder(text: str) -> bool:
 # ---------------------------------------------------------------- 取文本块
 
 def blocks_docx(path: Path):
+    """读取 docx 的文字块：正文 + 页眉/页脚/批注/脚注/尾注；有图片则返回 warn。
+
+    v0.1.5 补洞：v0.1.4 只读 word/document.xml，页眉、页脚、批注里的敏感信息
+    全部漏掉；内嵌截图不 OCR 也从不提示。现在：
+      * loc 保持正文为 `P#`（兼容旧用例），其他 part 用 `页眉1!P#` / `页脚1!P#` /
+        `批注!P#` / `脚注!P#` / `尾注!P#`；
+      * 存在 word/media/* 图片时返回 (blocks, "embedded_images:N")，由 scan_file 降级提示。
+    """
     with zipfile.ZipFile(path) as z:
-        xml = z.read("word/document.xml").decode("utf-8", "replace")
-    out = []
-    for i, p in enumerate(re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S), 1):
-        t = "".join(re.findall(r"<w:t[^>]*>(.*?)</w:t>", p, flags=re.S))
-        t = html.unescape(re.sub(r"<[^>]+>", "", t)).strip()
-        if t:
-            out.append({"loc": "P%d" % i, "text": t, "header": None, "sid": None})
-    return out
+        names = z.namelist()
+
+        def _part_blocks(part: str, prefix: str):
+            if part not in names:
+                return []
+            xml = z.read(part).decode("utf-8", "replace")
+            out_ = []
+            for i, p_ in enumerate(re.findall(r"<w:p[ >].*?</w:p>", xml, flags=re.S), 1):
+                t = "".join(re.findall(r"<w:t[^>]*>(.*?)</w:t>", p_, flags=re.S))
+                t = html.unescape(re.sub(r"<[^>]+>", "", t)).strip()
+                if t:
+                    loc = ("%s!P%d" % (prefix, i)) if prefix else ("P%d" % i)
+                    out_.append({"loc": loc, "text": t, "header": None, "sid": None, "part": part})
+            return out_
+
+        out = _part_blocks("word/document.xml", "")
+        for pat_, prefix in ((r"word/header(\d+)\.xml$", "页眉"),
+                             (r"word/footer(\d+)\.xml$", "页脚")):
+            parts_ = []
+            for n in names:
+                m = re.match(pat_, n)
+                if m:
+                    parts_.append((int(m.group(1)), n))
+            for num, part in sorted(parts_):
+                out.extend(_part_blocks(part, "%s%d" % (prefix, num)))
+        for part, prefix in (("word/comments.xml", "批注"),
+                             ("word/footnotes.xml", "脚注"),
+                             ("word/endnotes.xml", "尾注")):
+            out.extend(_part_blocks(part, prefix))
+        media = [n for n in names if n.startswith("word/media/") and not n.endswith("/")]
+        if media:
+            return out, "embedded_images:%d" % len(media)
+        return out
+
+
+def _docx_part_for_loc(loc: str) -> str:
+    prefix, sep, rest = (loc or "").partition("!P")
+    if not sep:
+        return "word/document.xml"
+    if not prefix:
+        return "word/document.xml"
+    m = re.fullmatch(r"页眉(\d+)", prefix)
+    if m:
+        return "word/header%s.xml" % m.group(1)
+    m = re.fullmatch(r"页脚(\d+)", prefix)
+    if m:
+        return "word/footer%s.xml" % m.group(1)
+    if prefix == "批注":
+        return "word/comments.xml"
+    if prefix == "脚注":
+        return "word/footnotes.xml"
+    if prefix == "尾注":
+        return "word/endnotes.xml"
+    return "word/document.xml"
+
+
+def _posix_rel(base_dir: str, target: str) -> str:
+    import posixpath
+    if target.startswith("/"):
+        return posixpath.normpath(target.lstrip("/"))
+    return posixpath.normpath(posixpath.join(base_dir, target))
+
+
+def _xlsx_sheet_info(z, names):
+    """返回 workbook 中各 sheet 的 name / XML 路径 / 批注 XML 路径（按 workbook 顺序）。"""
+    wbx = z.read("xl/workbook.xml").decode("utf-8", "replace") if "xl/workbook.xml" in names else ""
+    rid2t = {}
+    rels_path = "xl/_rels/workbook.xml.rels"
+    if rels_path in names:
+        rx = z.read(rels_path).decode("utf-8", "replace")
+        for tag in re.findall(r"<Relationship\b[^>]*>", rx):
+            rid = re.search(r'\bId="([^"]+)"', tag)
+            tgt = re.search(r'\bTarget="([^"]+)"', tag)
+            if rid and tgt:
+                rid2t[rid.group(1)] = tgt.group(1)
+    sheets = []
+    for tag in re.findall(r"<sheet\b[^>]*>", wbx):
+        mn = re.search(r'\bname="([^"]+)"', tag)
+        rd = re.search(r'\br:id="([^"]+)"', tag)
+        if not mn or not rd:
+            continue
+        name = html.unescape(mn.group(1))
+        target = rid2t.get(rd.group(1), "")
+        path = _posix_rel("xl", target) if target else ""
+        if not path or path not in names:
+            continue
+        sheets.append({"name": name, "path": path, "comments": [], "threaded": []})
+    if not sheets:
+        # 没有 rels 映射时的兜底：按 sheetN.xml 排序，名字退化为 sheetN
+        for n in sorted(names):
+            m = re.match(r"xl/worksheets/sheet(\d+)\.xml$", n)
+            if m:
+                sheets.append({"name": "sheet%s" % m.group(1), "path": n, "comments": [], "threaded": []})
+    # 每个 sheet 的批注/线程批注：通过 sheet rels 找
+    for si in sheets:
+        base = si["path"].rsplit("/", 1)[0]  # xl/worksheets
+        leaf = si["path"].rsplit("/", 1)[1]
+        rp = "%s/_rels/%s.rels" % (base, leaf)
+        if rp not in names:
+            continue
+        rx = z.read(rp).decode("utf-8", "replace")
+        for tag in re.findall(r"<Relationship\b[^>]*>", rx):
+            typ = re.search(r'\bType="([^"]+)"', tag)
+            tgt = re.search(r'\bTarget="([^"]+)"', tag)
+            if not typ or not tgt:
+                continue
+            t = typ.group(1).lower()
+            path = _posix_rel(base, tgt.group(1))
+            if path not in names:
+                continue
+            if "threadedcomments" in t:
+                si["threaded"].append(path)
+            elif t.endswith("/comments"):
+                si["comments"].append(path)
+    return sheets
+
+
+def _xlsx_read_shared(z, names):
+    shared = []
+    if "xl/sharedStrings.xml" in names:
+        sx = z.read("xl/sharedStrings.xml").decode("utf-8", "replace")
+        for si in re.findall(r"<si\b[^>]*>(.*?)</si>", sx, flags=re.S):
+            shared.append(
+                html.unescape("".join(re.findall(r"<t[^>]*>(.*?)</t>", si, flags=re.S)))
+            )
+    return shared
 
 
 def blocks_xlsx(path: Path):
+    """读取 xlsx 单元格 + 批注（含隐藏工作表）；支持 sharedStrings 与 inlineStr。
+
+    v0.1.5 修复：
+      * inlineStr（openpyxl 等写出）以前整表读不到 → blocks=0 / status=ok 静默漏扫；
+      * 表头识别以前硬要求首个表头行 >=3 个非空单元格 → 1~2 列的名单表整张被跳过；
+      * xl/comments*.xml 与 threadedComments 以前不读 → 批注里的敏感信息漏扫。
+    隐藏工作表本来就会遍历全部 sheet XML，v0.1.5 保持并靠 sheet rels 正确映射表名。
+    """
     with zipfile.ZipFile(path) as z:
         names = z.namelist()
-        shared = []
-        if "xl/sharedStrings.xml" in names:
-            sx = z.read("xl/sharedStrings.xml").decode("utf-8", "replace")
-            for si in re.findall(r"<si>(.*?)</si>", sx, flags=re.S):
-                shared.append(
-                    html.unescape("".join(re.findall(r"<t[^>]*>(.*?)</t>", si, flags=re.S)))
-                )
-        sheet_names = {}
-        if "xl/workbook.xml" in names:
-            wbx = z.read("xl/workbook.xml").decode("utf-8", "replace")
-            for i, n in enumerate(re.findall(r"<sheet\b[^>]*?name=\"([^\"]+)\"", wbx), 1):
-                sheet_names[i] = n
-        sheets = sorted(n for n in names if re.match(r"xl/worksheets/sheet\d+\.xml$", n))
+        shared = _xlsx_read_shared(z, names)
+        sheets = _xlsx_sheet_info(z, names)
         out = []
-        for si, sh in enumerate(sheets, 1):
-            sname = sheet_names.get(si, "sheet%d" % si)
-            xml = z.read(sh).decode("utf-8", "replace")
-            header = {}
-            header_row_seen = False
+        for si in sheets:
+            sname = si["name"]
+            xml = z.read(si["path"]).decode("utf-8", "replace")
+            rows = []
             for rnum, body in re.findall(
                 r'<row[^>]*r="(\d+)"[^>]*>(.*?)</row>', xml, flags=re.S
             ):
                 cells = {}
                 for m in re.finditer(
-                    r'<c[^>]*r="([A-Z]+)(\d+)"([^>]*?)(?:/>|>(.*?)</c>)', body, flags=re.S
+                    r'<c\b[^>]*?r="([A-Z]+)(\d+)"([^>]*?)(?:/>|>(.*?)</c>)', body, flags=re.S
                 ):
                     col, _rn, attrs, inner = m.group(1), m.group(2), m.group(3), (m.group(4) or "")
-                    v = re.search(r"<v>(.*?)</v>", inner, flags=re.S)
-                    if not v:
+                    tm = re.search(r'\bt="([^"]*)"', attrs)
+                    ctype = tm.group(1) if tm else "n"
+                    val, sid, inline = "", None, False
+                    if ctype == "s":
+                        vm = re.search(r"<v[^>]*>(.*?)</v>", inner, flags=re.S)
+                        if not vm:
+                            continue
+                        try:
+                            sid = int(vm.group(1))
+                        except ValueError:
+                            continue
+                        val = shared[sid] if 0 <= sid < len(shared) else ""
+                    elif ctype == "inlineStr":
+                        ism = re.search(r"<is\b[^>]*>(.*?)</is>", inner, flags=re.S)
+                        seg = ism.group(1) if ism else inner
+                        val = html.unescape("".join(re.findall(r"<t[^>]*>(.*?)</t>", seg, flags=re.S)))
+                        inline = True
+                    else:
+                        vm = re.search(r"<v[^>]*>(.*?)</v>", inner, flags=re.S)
+                        if not vm:
+                            continue
+                        val = html.unescape(vm.group(1))
+                    if val is None or str(val).strip() == "":
                         continue
-                    val, sid = v.group(1), None
-                    if 't="s"' in attrs:
-                        sid = int(val)
-                        val = shared[sid] if sid < len(shared) else ""
-                    if val:
-                        cells[col] = (val, sid)
-                if not header and not header_row_seen:
-                    # 第一个非空行即表头：只登记列名，不产出任何命中。
-                    # 注意：A1 常是跨列合并的说明文字，不能当表头用，所以取「第一个
-                    # 有 >=3 个非空单元格的行」作为表头行。
-                    if len(cells) >= 3:
-                        header = {c: v[0] for c, v in cells.items()}
-                        header_row_seen = True
+                    cells[col] = (str(val), sid, inline)
+                if cells:
+                    rows.append((int(rnum), cells))
+            if not rows:
+                continue
+            # 表头行：前 10 个非空行里第一个 >=2 个非空单元格的行；找不到就不设表头（1 列名单全扫）
+            header = {}
+            header_row = None
+            for rn, cs in rows[:10]:
+                if len(cs) >= 2:
+                    header_row = rn
+                    header = {c: v[0] for c, v in cs.items()}
+                    break
+            for rn, cs in rows:
+                if header_row is not None and rn == header_row:
                     continue
-                if not header:
-                    # 表头之前的多行说明区：正常扫描，不套表头语义
-                    pass
-                for col, (val, sid) in cells.items():
-                    out.append(
-                        {
-                            "loc": "%s!%s%s" % (sname, col, rnum),
-                            "text": val,
-                            "header": header.get(col),
-                            "sid": sid,
-                        }
-                    )
+                for col, (val, sid, inline) in cs.items():
+                    out.append({
+                        "loc": "%s!%s%d" % (sname, col, rn),
+                        "text": val,
+                        "header": header.get(col),
+                        "sid": sid,
+                        "inline": inline,
+                        "sheet_path": si["path"],
+                        "cell": "%s%d" % (col, rn),
+                    })
+            # 批注（legacy comments + threadedComments）
+            for cpath in si["comments"]:
+                cx = z.read(cpath).decode("utf-8", "replace")
+                for ctag in re.findall(r"<comment\b[^>]*>.*?</comment>", cx, flags=re.S):
+                    mref = re.search(r'\bref="([A-Z]+\d+)"', ctag)
+                    mtxt = re.search(r"<text\b[^>]*>(.*?)</text>", ctag, flags=re.S)
+                    seg = mtxt.group(1) if mtxt else ctag
+                    ctext = html.unescape("".join(re.findall(r"<t[^>]*>(.*?)</t>", seg, flags=re.S))).strip()
+                    if ctext:
+                        out.append({
+                            "loc": "%s!批注@%s" % (sname, mref.group(1) if mref else "?"),
+                            "text": ctext, "header": None, "sid": None,
+                            "comment_part": cpath,
+                        })
+            for tpath in si["threaded"]:
+                tx = z.read(tpath).decode("utf-8", "replace")
+                for tc in re.findall(r"<threadedComment\b[^>]*>.*?</threadedComment>", tx, flags=re.S):
+                    mref = re.search(r'\bref="([A-Z]+\d+)"', tc)
+                    mtxt = re.search(r"<text\b[^>]*>(.*?)</text>", tc, flags=re.S)
+                    raw = mtxt.group(1) if mtxt else ""
+                    ctext = html.unescape(re.sub(r"<[^>]+>", "", raw)).strip()
+                    if ctext:
+                        out.append({
+                            "loc": "%s!批注@%s" % (sname, mref.group(1) if mref else "?"),
+                            "text": ctext, "header": None, "sid": None,
+                            "comment_part": tpath,
+                        })
         return out, shared
 
 
@@ -627,6 +864,13 @@ def scan_file(path, packs=("L2", "credential"), rules_dir=None):
             "advice": "检查 PDF 需安装 pymupdf（pip install pymupdf）；未检查不等于干净",
             "path": str(p),
         }
+    if not blocks and ext in (".xlsx", ".xlsm"):
+        return {
+            "status": "degraded",
+            "reason": "no_blocks_parsed",
+            "advice": "识别为 Excel 但未读出任何单元格（可能是格式变体或空文件）；未检查不等于干净。",
+            "path": str(p),
+        }
 
     rules = load_rules(packs, rules_dir)
     INVALID_RULES.clear()
@@ -689,6 +933,17 @@ def scan_file(path, packs=("L2", "credential"), rules_dir=None):
             hit_map[(x["loc"], "cross:" + x["rule"])] = x
 
     findings = sorted(hit_map.values(), key=lambda x: (x["loc"], str(x["level"])))
+    allow_vals, allow_pats, allow_warn = _load_allowlist(rules_dir)
+    allowlisted = 0
+    if allow_vals or allow_pats:
+        kept = []
+        for f in findings:
+            v = str(f.get("full") or f.get("hit") or "").strip()
+            if v and (v in allow_vals or any(pat.fullmatch(v) for pat in allow_pats)):
+                allowlisted += 1
+                continue
+            kept.append(f)
+        findings = kept
     counts = {}
     for f in findings:
         counts[f["level"]] = counts.get(f["level"], 0) + 1
@@ -705,6 +960,10 @@ def scan_file(path, packs=("L2", "credential"), rules_dir=None):
         "dependency": dependency_status(),
         "rules_invalid": sorted(INVALID_RULES),
     }
+    if allowlisted:
+        result["allowlisted"] = allowlisted
+    if allow_warn:
+        result["warn_allowlist"] = allow_warn
     if INVALID_RULES:
         result["warn_rules_invalid"] = (
             "以下规则的正则写错已跳过，本次扫描未应用它们：%s —— 请检查规则文件"
@@ -718,6 +977,15 @@ def scan_file(path, packs=("L2", "credential"), rules_dir=None):
         result["advice"] = (
             "该 PDF 文本层很稀疏（每页不足 50 字符），很可能正文是扫描图："
             "上面 list 的是有文本层部分的结果，**图像内文字完全未检查**。请先 OCR 再判定。"
+        )
+    elif warn and warn.startswith("embedded_images:"):
+        n_img = warn.split(":", 1)[1]
+        result["status"] = "degraded"
+        result["reason"] = "embedded_images_unscanned"
+        result["unscanned_images"] = int(n_img) if n_img.isdigit() else n_img
+        result["advice"] = (
+            "文档内含 %s 张图片，图片内文字未做 OCR（图片也可能是截图泄露源）；"
+            "未检查不等于干净，请先 OCR 或移除图片后再判定交付。" % n_img
         )
     return result
 
@@ -850,30 +1118,62 @@ def _redact_pdf(src, dst, staged):
 
 def redact_file(path, out_dir=None, packs=("L2", "credential"), rules_dir=None,
                 mask_levels=("block", "confirm", "warn"), mask_mode="robust"):
-    """在副本上脱敏；原文件不动。返回副本路径与复核结果。"""
+    """在副本上脱敏；原文件不动。
+
+    v0.1.5 起 fail-closed：只要 accepted 泄露没有清零，或复核状态不是 ok
+    （degraded 也不行：如文档含图片未 OCR / PDF 稀疏文本层），status 一律
+    blocked、deliverable=False，绝不把原样复制件或带残留的副本说成交付物。
+    """
     src = Path(path)
     scan = scan_file(src, packs, rules_dir)
     if scan["status"] in ("error", "unsupported"):
-        return {"status": scan["status"], "reason": scan.get("reason"), "source": str(src)}
+        return {"status": scan["status"], "reason": scan.get("reason"), "source": str(src),
+                "deliverable": False}
 
     findings = [f for f in scan.get("findings", []) if f.get("level") in mask_levels]
     staged = [f for f in findings if _mask_for(f)]
+    if not staged and scan.get("status") != "ok":
+        # 源文件本身没扫干净（图片未 OCR / 稀疏 PDF 等），又没有可替换文本：
+        # 不要把原样复制件当脱敏副本生成。
+        return {
+            "status": "blocked",
+            "reason": "source_scan_not_clean:%s" % scan.get("status"),
+            "deliverable": False,
+            "source": str(src),
+            "redacted_copy": None,
+            "original_untouched": True,
+            "staged": 0,
+            "replaced": 0,
+            "residual_total": None,
+            "residual_block": None,
+            "residual_detail": [],
+            "verify_status": scan.get("status"),
+            "verify_reason": scan.get("reason"),
+            **({"advice": scan.get("advice")} if scan.get("advice") else {}),
+        }
 
     root = Path(out_dir) if out_dir else (src.parent / "deliver_gate_out")
     root.mkdir(parents=True, exist_ok=True)
     dst = root / ("%s_redacted%s" % (src.stem, src.suffix))
-
     ext = src.suffix.lower()
     replaced = 0
-    if ext in (".xlsx", ".xlsm") and staged:
+    produced = False
+    fail_reason = ""
+
+    if not staged:
+        shutil.copy2(src, dst)
+        produced = True
+    elif ext in (".xlsx", ".xlsm") and staged:
         replaced = _redact_xlsx(src, dst, staged)
+        produced = dst.exists() and replaced > 0
+        if not produced:
+            fail_reason = "no_replacements_made"
     elif ext == ".docx" and staged:
-        # 段落级补检：scan_file 的 hit_map 按 (loc, level) 去重，
-        # 同段落同规则的第二处命中会被吞掉（实测 P109 的 10.1.2.3）。
-        # 脱敏前按段落文本重扫，把同段内「该规则的所有命中」都补进 staged。
+        # 段落级补检：同段落同规则第二处命中可能被 hit_map 去重；脱敏前按块重扫。
         extra = []
         _got = blocks_docx(src)
         _blist = _got[0] if isinstance(_got, tuple) else _got
+        allow_vals, allow_pats, _ = _load_allowlist(rules_dir)
         for b in (_blist or []):
             txt = b["text"]
             for layer, r in load_rules(packs, rules_dir):
@@ -884,6 +1184,8 @@ def redact_file(path, out_dir=None, packs=("L2", "credential"), rules_dir=None,
                     for mm in re.finditer((r.get("detector") or r).get("pattern") or "", txt):
                         v = mm.group(0)
                         if v in seen or not _mask_for({"rule": r["id"], "level": r.get("level")}):
+                            continue
+                        if v in allow_vals or any(pat.fullmatch(v) for pat in allow_pats):
                             continue
                         if not _is_placeholder(v):
                             seen.add(v)
@@ -896,21 +1198,64 @@ def redact_file(path, out_dir=None, packs=("L2", "credential"), rules_dir=None,
         if extra:
             staged = staged + extra
         replaced = _redact_docx(src, dst, staged)
+        produced = dst.exists() and replaced > 0
+        if not produced:
+            fail_reason = "no_replacements_made"
     elif ext == ".pdf" and staged:
         replaced = _redact_pdf(src, dst, staged)
-        if not replaced:
-            shutil.copy2(src, dst)
+        produced = dst.exists() and replaced > 0
+        if not produced:
+            fail_reason = "pdf_redaction_produced_no_replacement"
     elif ext in (".txt", ".md", ".csv") and staged:
         replaced = _redact_text(src, dst, staged, mask_mode)
+        produced = dst.exists() and replaced > 0
+        if not produced:
+            fail_reason = "no_replacements_made"
     else:
-        shutil.copy2(src, dst)
+        # 有命中但不能脱敏的格式（如 pptx）绝不复制原文冒充副本
+        fail_reason = "redaction_not_supported_for_format:%s" % ext
+        produced = False
+
+    if not produced:
+        # 失败副本（若已被写入）由本工具刚生成，删掉避免误交付
+        try:
+            if dst.exists():
+                dst.unlink()
+        except Exception:
+            pass
+        return {
+            "status": "blocked",
+            "reason": fail_reason or "no_deliverable_copy_produced",
+            "deliverable": False,
+            "source": str(src),
+            "redacted_copy": None,
+            "original_untouched": True,
+            "staged": len(staged),
+            "replaced": replaced,
+            "residual_total": None,
+            "residual_block": None,
+            "residual_detail": [],
+            "verify_status": None,
+        }
 
     verify = scan_file(dst, packs, rules_dir)
-    residual = [f for f in verify.get("findings", []) if f.get("level") in mask_levels]
-    residual = [f for f in residual if not _is_placeholder(f.get("hit", ""))]
+    residual = [
+        f for f in verify.get("findings", [])
+        if f.get("level") in mask_levels
+        and not _is_placeholder(f.get("hit", ""))
+        and not _is_placeholder(f.get("full", ""))
+    ]
+    verify_status = verify.get("status")
+    if residual:
+        status, reason, deliverable = "blocked", "residual_after_redaction", False
+    elif verify_status != "ok":
+        status, reason, deliverable = "blocked", "verify_not_clean:%s" % verify_status, False
+    else:
+        status, reason, deliverable = "ok", None, True
 
-    return {
-        "status": "ok",
+    out = {
+        "status": status,
+        "deliverable": deliverable,
         "source": str(src),
         "redacted_copy": str(dst),
         "original_untouched": True,
@@ -921,10 +1266,18 @@ def redact_file(path, out_dir=None, packs=("L2", "credential"), rules_dir=None,
             if verify.get("findings") is not None
             else None
         ),
+        "residual_total": len(residual),
         "residual_block": len(residual),
         "residual_detail": residual[:20],
-        "verify_status": verify["status"],
+        "verify_status": verify_status,
     }
+    if reason:
+        out["reason"] = reason
+    if verify.get("reason"):
+        out["verify_reason"] = verify.get("reason")
+    if verify.get("advice"):
+        out["advice"] = verify.get("advice")
+    return out
 
 
 # Unicode 不安全字符的「肉眼同形」替代（避免人的肉眼看不出来，机器可查）
@@ -1001,117 +1354,292 @@ def _redact_text(src: Path, dst: Path, findings, mode: str = "robust") -> int:
 
 
 def _redact_xlsx(src: Path, dst: Path, findings) -> int:
+    """xlsx 脱敏：sharedStrings + inlineStr 单元格 + 批注 XML；无 sharedStrings 也不崩。"""
     with zipfile.ZipFile(src) as z:
-        items = {n: z.read(n) for n in z.namelist()}
-    sx = items["xl/sharedStrings.xml"].decode("utf-8", "replace")
-    sis = re.findall(r"<si>(.*?)</si>", sx, flags=re.S)
-    texts = [
-        html.unescape("".join(re.findall(r"<t[^>]*>(.*?)</t>", s, flags=re.S))) for s in sis
-    ]
-    targets = {}
+        names = z.namelist()
+        items = {n: z.read(n) for n in names}
+        sheet_info = _xlsx_sheet_info(z, names)
+    replaced = 0
+
+    # 1) sharedStrings（按 sid 整条替换）
+    if "xl/sharedStrings.xml" in items:
+        sx = items["xl/sharedStrings.xml"].decode("utf-8", "replace")
+        sis = re.findall(r"<si\b[^>]*>(.*?)</si>", sx, flags=re.S)
+        texts = [
+            html.unescape("".join(re.findall(r"<t[^>]*>(.*?)</t>", si, flags=re.S))) for si in sis
+        ]
+        targets = {}
+        for f in findings:
+            sid = f.get("sid")
+            if sid is not None and 0 <= sid < len(texts):
+                mask = _mask_for(f)
+                if mask:
+                    targets[sid] = mask
+        if targets:
+            for sid, val in targets.items():
+                texts[sid] = val
+            head = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                'count="%d" uniqueCount="%d">' % (len(texts), len(texts))
+            )
+            body = "".join("<si><t>%s</t></si>" % _esc_keep_entities(t) for t in texts)
+            items["xl/sharedStrings.xml"] = (head + body + "</sst>").encode("utf-8")
+            replaced += len(targets)
+
+    sheet_by_name = {si["name"]: si for si in sheet_info}
+
+    # 2) inlineStr 单元格 + 批注
     for f in findings:
-        sid = f.get("sid")
-        if sid is not None and 0 <= sid < len(texts):
-            targets[sid] = _mask_for(f)
-    for sid, val in targets.items():
-        texts[sid] = val
-    head = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
-        'count="%d" uniqueCount="%d">' % (len(texts), len(texts))
-    )
-    body = "".join("<si><t>%s</t></si>" % _esc_keep_entities(t) for t in texts)
-    items["xl/sharedStrings.xml"] = (head + body + "</sst>").encode("utf-8")
+        loc = f.get("loc") or ""
+        value = (f.get("full") or f.get("hit") or "").strip()
+        mask = _mask_for(f) or ""
+        if not value or not mask:
+            continue
+        if "!批注@" in loc:
+            sname = loc.split("!批注@", 1)[0]
+            si = sheet_by_name.get(sname)
+            parts = (si["comments"] + si["threaded"]) if si else [
+                n for n in items if re.match(r"xl/(threadedComments/threadedComment|comments)\d*\.xml$", n)
+            ]
+            for part in parts:
+                if part not in items:
+                    continue
+                xml = items[part].decode("utf-8", "replace")
+                old_esc, new_esc = html.escape(value, quote=False), html.escape(mask, quote=False)
+                nx = xml.replace(old_esc, new_esc)
+                if nx != xml:
+                    items[part] = nx.encode("utf-8")
+                    replaced += 1
+            continue
+        m = re.match(r"^(.+)!([A-Z]+\d+)$", loc)
+        if not m:
+            continue
+        sname, cell = m.group(1), m.group(2)
+        si = sheet_by_name.get(sname)
+        if not si:
+            continue
+        part = si["path"]
+        xml = items[part].decode("utf-8", "replace")
+        pat = re.compile(r'(<c\b[^>]*\br="%s"[^>]*>)(.*?)(</c>)' % re.escape(cell), flags=re.S)
+
+        def _repl(mm, _mask=mask):
+            head, inner, tail = mm.groups()
+            if 't="inlineStr"' not in head:
+                return mm.group(0)
+            if "<is" in inner:
+                new_inner = re.sub(
+                    r"<is\b[^>]*>.*?</is>",
+                    "<is><t>%s</t></is>" % _esc_keep_entities(_mask),
+                    inner, count=1, flags=re.S,
+                )
+                return head + new_inner + tail
+            return mm.group(0)
+
+        nx = pat.sub(_repl, xml, count=1)
+        if nx != xml:
+            items[part] = nx.encode("utf-8")
+            replaced += 1
+
     with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zo:
         for n, b in items.items():
             zo.writestr(n, b)
-    return len(targets)
+    return replaced
 
 
 def _redact_docx(src: Path, dst: Path, findings) -> int:
-    """docx 脱敏：段落级替换，按 (段落, 值, 第几次出现) 精确落位。
-
-    三次实测踩坑（都已修）：
-      ① 全局 `xml.replace` 跨段落误删相邻值 —— P109 把 10.1.2.3 一起换掉；
-      ② 同段同值出现两次，`str.find` 只认第一处 —— P109/P118 第二处漏脱；
-      ③ **扫描给的 span 会错位**：`text.find(hit)` 在本段里有更早的同前缀值时
-         拿到的是别人的位置 —— P109 报 span[21,33] 实际指的是 "3 / 出厂 192.1"。
-    现行：不再信 span，改用「段落纯文本 + 值 + 该值在本段的序号」定位。
-    """
+    """docx 脱敏：正文 + 页眉/页脚/批注/脚注/尾注，按 (part, 段落, 值) 精确落位。"""
     with zipfile.ZipFile(src) as z:
-        items = {n: z.read(n) for n in z.namelist()}
-    xml = items["word/document.xml"].decode("utf-8", "replace")
-    paras = list(re.finditer(r"<w:p[ >].*?</w:p>", xml, flags=re.S))
-
-    jobs = {}
+        names = z.namelist()
+        items = {n: z.read(n) for n in names}
+    jobs_by_part = {}
     for f in findings:
-        mm = re.fullmatch(r"P(\d+)", f.get("loc") or "")
+        loc = f.get("loc") or ""
+        mm = re.fullmatch(r"(?:.+!)?P(\d+)", loc)
         value = (f.get("full") or f.get("hit") or "").strip()
         mask = _mask_for(f) or ""
         if not mm or not value or not mask:
             continue
-        jobs.setdefault(int(mm.group(1)) - 1, []).append((value, mask))
-
-    # 同段内「规则 A 的值包含规则 B 的值」时，先换长的：
-    # 实测 P118 里 10.1.2.4 先被 internal_hosts 换掉，
-    # 后面的 10.1.2.4:502（带端口）就只能匹配到前半截，导致残留。
-    for idx in jobs:
-        jobs[idx] = sorted(dict.fromkeys(jobs[idx]), key=lambda t: -len(t[0]))
-
-    rebuilt, count = {}, 0
-    for idx, todo in jobs.items():
-        if not (0 <= idx < len(paras)):
+        part = _docx_part_for_loc(loc)
+        if part not in items:
             continue
-        block = paras[idx].group(0)
-        tm_list = list(re.finditer(r"(<w:t[^>]*>)(.*?)(</w:t>)", block, flags=re.S))
-        if not tm_list:
-            continue
-        plain = "".join(html.unescape(t.group(2)) for t in tm_list)
-        new_plain = plain
-        for value, mask in todo:
-            j = new_plain.find(value)
-            if j >= 0:
-                new_plain = new_plain[:j] + mask + new_plain[j + len(value):]
-                count += 1
-        if new_plain == plain:
-            continue
-        first = tm_list[0]
-        seg = (block[: first.start(2)]
-               + html.escape(new_plain, quote=False)
-               + block[first.end(2):])
-        for t in reversed(tm_list[1:]):
-            seg = seg[: t.start()] + seg[t.end():]
-        rebuilt[idx] = seg
+        jobs_by_part.setdefault(part, {}).setdefault(int(mm.group(1)) - 1, []).append((value, mask))
 
-    out, last = [], 0
-    for i, pm in enumerate(paras):
-        out.append(xml[last:pm.start()])
-        out.append(rebuilt.get(i, pm.group(0)))
-        last = pm.end()
-    out.append(xml[last:])
-    xml = "".join(out)
+    total = 0
+    for part, jobs in jobs_by_part.items():
+        xml = items[part].decode("utf-8", "replace")
+        paras = list(re.finditer(r"<w:p[ >].*?</w:p>", xml, flags=re.S))
+        for idx in jobs:
+            jobs[idx] = sorted(dict.fromkeys(jobs[idx]), key=lambda t: -len(t[0]))
 
-    items["word/document.xml"] = xml.encode("utf-8")
+        rebuilt, count = {}, 0
+        for idx, todo in jobs.items():
+            if not (0 <= idx < len(paras)):
+                continue
+            block = paras[idx].group(0)
+            tm_list = list(re.finditer(r"(<w:t[^>]*>)(.*?)(</w:t>)", block, flags=re.S))
+            if not tm_list:
+                continue
+            plain = "".join(html.unescape(t.group(2)) for t in tm_list)
+            new_plain = plain
+            for value, mask in todo:
+                j = new_plain.find(value)
+                if j >= 0:
+                    new_plain = new_plain[:j] + mask + new_plain[j + len(value):]
+                    count += 1
+            if new_plain == plain:
+                continue
+            first = tm_list[0]
+            seg = (block[: first.start(2)]
+                   + html.escape(new_plain, quote=False)
+                   + block[first.end(2):])
+            for t in reversed(tm_list[1:]):
+                seg = seg[: t.start()] + seg[t.end():]
+            rebuilt[idx] = seg
+
+        out, last = [], 0
+        for i, pm in enumerate(paras):
+            out.append(xml[last:pm.start()])
+            out.append(rebuilt.get(i, pm.group(0)))
+            last = pm.end()
+        out.append(xml[last:])
+        items[part] = "".join(out).encode("utf-8")
+        total += count
+
     with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zo:
         for n, b in items.items():
             zo.writestr(n, b)
-    return count
-
+    return total
 
 
 def rules_summary(rules_dir=None):
     d = Path(rules_dir) if rules_dir else (HERE / "rules")
     l1 = json.loads((d / "L1_common.json").read_text(encoding="utf-8"))
-    l2 = json.loads((d / "L2_org.template.json").read_text(encoding="utf-8"))
+    l2_path = _resolve_rules_path(d, "L2")
+    l2 = json.loads(l2_path.read_text(encoding="utf-8"))
     l3 = json.loads((d / "L3_industry_packs.json").read_text(encoding="utf-8"))
+    l2_active = []
+    for k, v in l2["entities"].items():
+        e = _expand_l2_entity(k, v)
+        if e and e.get("pattern"):
+            l2_active.append(k)
     return {
         "L1": [r["id"] for r in l1["rules"]],
-        "L2": [k for k, v in l2["entities"].items() if v.get("pattern")],
+        "L2": l2_active,
+        "L2_source": l2_path.name,
         "L3": {k: [r["id"] for r in v["rules"]] for k, v in l3["packs"].items()},
         "total": len(l1["rules"])
-        + len([1 for v in l2["entities"].values() if v.get("pattern")])
+        + len(l2_active)
         + sum(len(v["rules"]) for v in l3["packs"].values()),
     }
+
+
+def sync_l2_from_inventory(inventory, out_dir="", dry_run=False):
+    """从本地资产台账 CSV/JSON 生成/更新 rules/L2_org.json 的名单实体。
+
+    不联网；只更新 L2 中名单型实体（customer_names / supplier_names / project_codes）
+    的 sample 列表；regex 型实体保留模板原样。CSV 格式：type,name[,aliases(|分隔)]，
+    可带表头；JSON 格式：{"customer_names": ["客户A", ...]} 或
+    [{"type": "customer_names", "name": "客户A", "aliases": [...]}]。
+    """
+    inv = Path(inventory).expanduser()
+    if not inv.exists():
+        return {"status": "error", "reason": "inventory_not_found", "inventory": str(inv)}
+    buckets, alias_map, unknown = {}, {}, []
+    type_alias = {
+        "客户": "customer_names", "客户名单": "customer_names",
+        "供应商": "supplier_names", "供应商名单": "supplier_names",
+        "项目": "project_codes", "项目代号": "project_codes",
+    }
+    try:
+        raw = inv.read_text(encoding="utf-8-sig")
+        if inv.suffix.lower() == ".json":
+            data = json.loads(raw)
+            if isinstance(data, dict) and isinstance(data.get("entities"), dict):
+                data = data["entities"]
+            if isinstance(data, dict):
+                for k, vals in data.items():
+                    typ = type_alias.get(str(k).strip(), str(k).strip())
+                    for item in (vals if isinstance(vals, list) else [vals]):
+                        if isinstance(item, str):
+                            buckets.setdefault(typ, []).append(item.strip())
+                        elif isinstance(item, dict):
+                            nm = item.get("name") or item.get("value") or item.get("label")
+                            if nm:
+                                buckets.setdefault(typ, []).append(str(nm).strip())
+                                als = item.get("aliases") or []
+                                if als:
+                                    alias_map.setdefault(typ, {})[str(nm).strip()] = list(als)
+            elif isinstance(data, list):
+                for item in data:
+                    if isinstance(item, dict):
+                        typ = item.get("type") or item.get("entity") or item.get("类别")
+                        nm = item.get("name") or item.get("value") or item.get("名称")
+                        if not typ or not nm:
+                            continue
+                        typ = type_alias.get(str(typ).strip(), str(typ).strip())
+                        buckets.setdefault(typ, []).append(str(nm).strip())
+                        if item.get("aliases"):
+                            alias_map.setdefault(typ, {})[str(nm).strip()] = list(item["aliases"])
+            else:
+                return {"status": "error", "reason": "unsupported_inventory_json"}
+        else:
+            rows = list(csv.reader(raw.splitlines()))
+            if not rows:
+                return {"status": "error", "reason": "empty_inventory"}
+            start_i = 0
+            if rows[0] and rows[0][0].strip().lower() in ("type", "类型", "entity", "实体"):
+                start_i = 1
+            for row in rows[start_i:]:
+                if len(row) < 2:
+                    continue
+                typ = type_alias.get(row[0].strip(), row[0].strip())
+                nm = row[1].strip()
+                if typ and nm:
+                    buckets.setdefault(typ, []).append(nm)
+                    if len(row) >= 3 and row[2].strip():
+                        alias_map.setdefault(typ, {})[nm] = [x.strip() for x in row[2].split("|") if x.strip()]
+    except Exception as ex:
+        return {"status": "error", "reason": "inventory_parse_failed: %s" % ex, "inventory": str(inv)}
+
+    out_d = Path(out_dir).expanduser() if out_dir else (HERE / "rules")
+    out_d.mkdir(parents=True, exist_ok=True)
+    out_path = out_d / "L2_org.json"
+    try:
+        if out_path.exists():
+            base = json.loads(out_path.read_text(encoding="utf-8"))
+        else:
+            base = json.loads((HERE / "rules" / "L2_org.template.json").read_text(encoding="utf-8"))
+    except Exception as ex:
+        return {"status": "error", "reason": "base_rules_load_failed: %s" % ex}
+    entities = base.setdefault("entities", {})
+    changed = {}
+    for typ, names in buckets.items():
+        ent = entities.get(typ)
+        if not isinstance(ent, dict) or ent.get("pattern") or ent.get("match") not in ("dict_exact", "dict_exact_or_alias"):
+            unknown.append(typ)
+            continue
+        clean_names = sorted({x for x in names if x})
+        if not clean_names:
+            continue
+        ent["sample"] = clean_names
+        if typ in alias_map:
+            amap = ent.setdefault("aliases", {})
+            for nm, als in alias_map[typ].items():
+                if nm in clean_names:
+                    amap[nm] = sorted(set(als))
+        changed[typ] = len(clean_names)
+
+    if not changed and unknown:
+        return {"status": "error", "reason": "no_supported_inventory_types",
+                "inventory": str(inv), "unknown_types": sorted(set(unknown))}
+    if dry_run:
+        return {"status": "dry_run", "inventory": str(inv), "target": str(out_path),
+                "counts": changed, "unknown_types": sorted(set(unknown)), "written": False}
+    out_path.write_text(json.dumps(base, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    json.loads(out_path.read_text(encoding="utf-8"))
+    return {"status": "ok", "inventory": str(inv), "target": str(out_path),
+            "counts": changed, "unknown_types": sorted(set(unknown)), "written": True}
 
 
 def _work_dir() -> Path:
@@ -1135,10 +1663,11 @@ def _worker_main(argv=None):
     import argparse
 
     ap = argparse.ArgumentParser(prog="plugin.py", add_help=True)
-    ap.add_argument("cmd", choices=["scan", "redact", "rules", "deps"])
+    ap.add_argument("cmd", choices=["scan", "redact", "rules", "deps", "l2-sync"])
     ap.add_argument("path", nargs="?", default="")
     ap.add_argument("--out-dir", default="")
     ap.add_argument("--packs", default="L2,credential")
+    ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
     packs = tuple(p.strip() for p in a.packs.split(",") if p.strip())
     try:
@@ -1152,6 +1681,10 @@ def _worker_main(argv=None):
             )
         elif a.cmd == "rules":
             out = rules_summary()
+        elif a.cmd == "l2-sync":
+            out = sync_l2_from_inventory(
+                Path(a.path).expanduser(), a.out_dir, dry_run=a.dry_run
+            )
         else:
             out = dependency_status()
     except SystemExit:
@@ -1186,9 +1719,10 @@ def dependency_status() -> dict:
     # 规则文件完整性（配置了 ≠ 能跑）
     st["rules"] = {}
     rd = HERE / "rules"
+    l2_path = _resolve_rules_path(rd, "L2")
+    st["L2_source"] = l2_path.name
     for fn, key in (
         ("L1_common.json", "L1"),
-        ("L2_org.template.json", "L2"),
         ("L3_industry_packs.json", "L3"),
     ):
         try:
@@ -1196,6 +1730,11 @@ def dependency_status() -> dict:
             st["rules"][key] = True
         except Exception as e:
             st["rules"][key] = "load_failed: %s" % e
+    try:
+        json.loads(l2_path.read_text(encoding="utf-8"))
+        st["rules"]["L2"] = True
+    except Exception as e:
+        st["rules"]["L2"] = "load_failed: %s" % e
     st["rules_ok"] = all(v is True for v in st["rules"].values())
     st["missing_optional"] = [] if st["pdf"] else ["pymupdf (检查 PDF 需要，pip install pymupdf)"]
     return st
@@ -1234,7 +1773,8 @@ def deliver_gate_redact(path: str, out_dir: str = "", packs: str = "L2,credentia
             the file stays machine-clean; "placeholder" writes readable Chinese placeholders.
 
     Returns:
-        str: JSON text with the copy path, replacement count and residual verification.
+        str: JSON text with the copy path, replacement count and residual verification;
+            status=blocked or deliverable=false means the copy must NOT be sent.
     """
     pack_list = tuple(p.strip() for p in (packs or "").split(",") if p.strip())
     res = redact_file(
@@ -1256,6 +1796,23 @@ def deliver_gate_rules() -> str:
     return json.dumps(rules_summary(), ensure_ascii=False)
 
 
+def deliver_gate_sync_l2(inventory: str, out_dir: str = "", dry_run: bool = True) -> str:
+    """Generate/update L2_org.json from a local asset inventory (CSV/JSON), offline.
+
+    Args:
+        inventory (str): Path to local inventory CSV/JSON (types: customer_names, supplier_names, project_codes; Chinese synonyms 客户/供应商/项目 accepted).
+        out_dir (str, optional): Directory where L2_org.json is written. Defaults to bundled rules dir.
+        dry_run (bool, optional): Preview counts only, do not write. Defaults to true.
+
+    Returns:
+        str: JSON text with counts and target path.
+    """
+    return json.dumps(
+        sync_l2_from_inventory(Path(inventory).expanduser(), out_dir, dry_run=bool(dry_run)),
+        ensure_ascii=False,
+    )
+
+
 TOOL_SPECS = [
     (
         "deliver_gate_scan",
@@ -1268,7 +1825,8 @@ TOOL_SPECS = [
         "deliver_gate_redact",
         deliver_gate_redact,
         "Produce a redacted copy of a file on disk; the original file stays untouched "
-        "and residuals are re-verified",
+        "and residuals are re-verified (fail-closed: status=blocked or deliverable=false "
+        "means do not deliver the copy)",
         "🛡️",
     ),
     (
@@ -1276,6 +1834,13 @@ TOOL_SPECS = [
         deliver_gate_rules,
         "List the three-layer rule set and how many rules each layer contributes",
         "📋",
+    ),
+    (
+        "deliver_gate_sync_l2",
+        deliver_gate_sync_l2,
+        "Offline: generate/update rules/L2_org.json name lists from a local CSV/JSON inventory "
+        "(dry_run defaults true); does not call any network",
+        "🧾",
     ),
 ]
 

@@ -1,0 +1,9 @@
+{
+  "_comment": "复制为 rules/allowlist.json 生效；values 精确匹配命中原文，patterns 用正则 fullmatch；仅放确认为误报的值，慎用宽泛正则",
+  "values": [
+    "202612180001"
+  ],
+  "patterns": [
+    "^ORD-\\d{10}$"
+  ]
+}
